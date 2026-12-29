@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.4] - 2026-12-28
+
+### Changed
+
+- The stored text of a Model whose embedded Models hold Models themselves is
+  different. `to_storage_dict`, pickles, and `TypeAdapter.dump_json` write it;
+  `model_dump` and `model_dump_json` do not and are unchanged. Storage dicts
+  and pickles written by 0.18.3 are read to equal Models, whatever the types of
+  their fields. 0.18.3 cannot read the new text and raises `TypeError` on the
+  affected fields. `from_storage_dict` now refuses malformed stored text in a
+  field that holds Models with a `ValidationError` located at the field; it
+  accepted it, and reading the field raised. ([#95])
+
+### Fixed
+
+- The stored text of a field that holds plain Models (`M`, `Embed[M]`,
+  `M | None`, `tuple[M, ...]`, `dict[str, M]`, `frozenset[M]`, and nestings of
+  these) is now linear in the size of the tree. Every level escaped the levels
+  below it again, so the text of a Model that holds its own kind was
+  exponential in its depth: a chain nested through a `tuple[M, ...]` field took
+  1,625 characters at depth 4 and 393,397 at depth 8, and takes 145 and 285
+  now. ([#95])
+- Building a Model around others, walking down it, dumping it, comparing it,
+  hashing it, and pickling it take time linear in the size of the tree for the
+  same fields. A Model now shares the storage of the Models it embeds and
+  prints it only for a pickle or a storage dict, so reading an embedded Model
+  parses nothing (after unpickling, nothing after the first read) and is about
+  three times as fast. Dumping a `frozenset` of several Models still orders
+  its members by their `repr`, as before. ([#95])
+
+[#95]: https://github.com/panproto/didactic/issues/95
+
 ## [0.18.3] - 2026-11-25
 
 ### Changed
