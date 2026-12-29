@@ -33,6 +33,7 @@ from __future__ import annotations
 import enum
 import json
 import re
+from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -51,10 +52,14 @@ from typing import (
 )
 from uuid import UUID
 
+from didactic.types._nested import NestedForm, NestedStorage, as_list, as_object
+
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from didactic.models._model import Model
+    from didactic.models._storage import ModelStorage
+    from didactic.types._nested import Node, Stored
     from didactic.types._typing import (
         Encoded,
         FieldValue,
@@ -200,6 +205,19 @@ class TypeTranslation:
 
     ``None`` for every other translation, for which :meth:`encode_wire`
     composes ``encode`` with ``from_json``.
+    """
+
+    nested: NestedForm | None = None
+    """How values convert to and from nodes, for a type that holds Models.
+
+    A Model stores a field with a nested form as a node, which shares the
+    storage of each embedded Model, and every other field as the text
+    ``encode`` returns. Set by ``Embed`` and bare Model fields and by every
+    container over one (``tuple[M, ...]``, ``M | None``, ``dict[str, M]``,
+    ``frozenset[M]``, and their nestings), whose ``encode`` and ``decode``
+    print and read the same nodes. ``None`` for every other translation,
+    including the tagged unions, whose stored text is wire JSON to every
+    depth.
     """
 
     def encode_wire(self, value: JsonValue) -> Encoded:
@@ -1948,6 +1966,35 @@ def _at_element[V, R](key: str | int, convert: Callable[[V], R], value: V) -> R:
         ) from None
 
 
+def _with_nested(
+    translation: TypeTranslation, nested: NestedForm | None
+) -> TypeTranslation:
+    """Make a container's or a Model's translation store nodes.
+
+    Parameters
+    ----------
+    translation
+        The translation of the type.
+    nested
+        The type's nested form, or ``None`` if it holds no Models.
+
+    Returns
+    -------
+    TypeTranslation
+        ``translation`` with ``nested`` set and, where it is not ``None``,
+        with the text of a value printed from and read into its node.
+    """
+    if nested is None:
+        return replace(translation, nested=None)
+    return replace(
+        translation,
+        nested=nested,
+        encode=nested.encode_text,
+        decode=nested.decode_text,
+        from_wire=nested.wire_text,
+    )
+
+
 def _classify_tuple(
     args: tuple[TypeForm | EllipsisType, ...],
 ) -> TypeTranslation:
@@ -1967,7 +2014,7 @@ def _classify_tuple(
 
         # see the optional wrapper: the container carries the element
         # translation's auxiliary contribution through.
-        return replace(
+        translation = replace(
             inner,
             sort=f"List {_paren(inner.sort)}",
             encode=_make_list_encoder(inner.encode),
@@ -1980,6 +2027,9 @@ def _classify_tuple(
             ),
             from_wire=None if inner.from_wire is None else _make_list_from_wire(inner),
         )
+        return _with_nested(
+            translation, None if inner.nested is None else _list_form(inner.nested)
+        )
     # heterogeneous tuple; defer until we have product-sort support
     msg = (
         "Heterogeneous tuples (e.g. tuple[A, B, C]) are not yet supported; "
@@ -1988,28 +2038,73 @@ def _classify_tuple(
     raise TypeNotSupportedError(msg)
 
 
+def _list_form(inner: NestedForm) -> NestedForm:
+    """Return the nested form of ``tuple[T, ...]`` given that of ``T``.
+
+    Parameters
+    ----------
+    inner
+        The element type's nested form.
+
+    Returns
+    -------
+    NestedForm
+        The form whose nodes are lists of the element's nodes.
+    """
+
+    def show(node: Node, model_text: Callable[[ModelStorage], str]) -> Encoded:
+        return json.dumps([inner.show(x, model_text) for x in cast("list[Node]", node)])
+
+    return NestedForm(
+        encode=_make_list_items(inner.encode),
+        decode=lambda node: tuple([inner.decode(x) for x in cast("list[Node]", node)]),
+        read=lambda v: [inner.read(x) for x in as_list(v)],
+        from_wire=lambda v: [inner.from_wire(x) for x in as_list(v)],
+        show=show,
+    )
+
+
 def _make_list_encoder(
     inner_encode: Callable[[FieldValue], Encoded],
 ) -> Callable[[FieldValue], Encoded]:
-    def enc(v: FieldValue) -> Encoded:
-        # JSON-encode the encoded items; the panproto string is therefore
-        # always a valid JSON array literal. Accept list as well as tuple
-        # so call sites migrating from Pydantic (which transparently
-        # coerces list to tuple for tuple-typed fields) do not have to
-        # rewrite every ``indices=[0, 1, 2]`` literal. Reject anything
-        # else with ``TypeError`` so the caller's ``ValidationError``
-        # carries the field name instead of a bare ``AssertionError``.
+    # the panproto string is a JSON array literal of the encoded items
+    items = _make_list_items(inner_encode)
+    return lambda v: json.dumps(items(v))
+
+
+def _make_list_items[R](
+    convert: Callable[[FieldValue], R],
+) -> Callable[[FieldValue], list[R]]:
+    """Build the element-wise conversion of a ``tuple[T, ...]`` value.
+
+    Parameters
+    ----------
+    convert
+        Validates one element and returns its stored form.
+
+    Returns
+    -------
+    Callable
+        Maps a tuple or list to the stored forms of its elements, and raises
+        ``TypeError`` for any other value.
+    """
+
+    def items(v: FieldValue) -> list[R]:
+        # Accept list as well as tuple so call sites migrating from
+        # Pydantic (which transparently coerces list to tuple for
+        # tuple-typed fields) do not have to rewrite every
+        # ``indices=[0, 1, 2]`` literal. Reject anything else with
+        # ``TypeError`` so the caller's ``ValidationError`` carries the
+        # field name instead of a bare ``AssertionError``.
         if not isinstance(v, (tuple, list)):
             msg = (
                 f"expected tuple or list for tuple[T, ...] field, "
                 f"got {type(v).__name__}"
             )
             raise TypeError(msg)
-        return json.dumps(
-            [_at_element(i, inner_encode, item) for i, item in enumerate(v)]
-        )
+        return [_at_element(i, convert, item) for i, item in enumerate(v)]
 
-    return enc
+    return items
 
 
 def _make_list_decoder(
@@ -2082,7 +2177,7 @@ def _classify_frozenset(args: tuple[TypeForm, ...]) -> TypeTranslation:
         raise TypeNotSupportedError(msg)
     inner = classify(args[0])
 
-    def enc(v: FieldValue) -> Encoded:
+    def members(v: FieldValue) -> Iterable[FieldValue]:
         # Accept any non-string iterable that can lawfully be coerced to
         # ``frozenset`` (set, frozenset, list, tuple). The same reasoning
         # as the tuple encoder applies: Pydantic coerces, callers
@@ -2097,7 +2192,10 @@ def _classify_frozenset(args: tuple[TypeForm, ...]) -> TypeTranslation:
                 f"field, got {type(v).__name__}"
             )
             raise TypeError(msg)
-        return json.dumps(sorted(inner.encode(item) for item in v))
+        return v
+
+    def enc(v: FieldValue) -> Encoded:
+        return json.dumps(sorted(inner.encode(item) for item in members(v)))
 
     def dec(s: Encoded) -> frozenset[FieldValue]:
         items: JsonValue = json.loads(s)
@@ -2130,7 +2228,25 @@ def _classify_frozenset(args: tuple[TypeForm, ...]) -> TypeTranslation:
             raise TypeError(msg)
         return json.dumps(sorted({inner.encode_wire(item) for item in v}))
 
-    return replace(
+    def nested_form(form: NestedForm) -> NestedForm:
+        def from_wire(v: JsonValue) -> Node:
+            return form.in_order(form.from_wire(x) for x in as_list(v))
+
+        def show(node: Node, model_text: Callable[[ModelStorage], str]) -> Encoded:
+            nodes = cast("list[Node]", node)
+            return json.dumps([form.show(x, model_text) for x in nodes])
+
+        return NestedForm(
+            encode=lambda v: form.in_order(form.encode(x) for x in members(v)),
+            decode=lambda node: frozenset(
+                [form.decode(x) for x in cast("list[Node]", node)]
+            ),
+            read=lambda v: form.in_order(form.read(x) for x in as_list(v)),
+            from_wire=from_wire,
+            show=show,
+        )
+
+    translation = replace(
         inner,
         sort=f"Set {_paren(inner.sort)}",
         encode=enc,
@@ -2140,6 +2256,9 @@ def _classify_frozenset(args: tuple[TypeForm, ...]) -> TypeTranslation:
         from_json=from_json,
         to_wire=None if inner.to_wire is None else to_wire,
         from_wire=None if inner.from_wire is None else from_wire,
+    )
+    return _with_nested(
+        translation, None if inner.nested is None else nested_form(inner.nested)
     )
 
 
@@ -2156,11 +2275,12 @@ def _classify_dict(args: tuple[TypeForm, ...]) -> TypeTranslation:
         raise TypeNotSupportedError(msg)
     inner = classify(value_type)
 
-    def enc(v: FieldValue) -> Encoded:
+    def items[R](v: FieldValue, convert: Callable[[FieldValue], R]) -> dict[str, R]:
         assert isinstance(v, dict)
-        return json.dumps(
-            {k: _at_element(k, inner.encode, val) for k, val in v.items()}
-        )
+        return {k: _at_element(k, convert, val) for k, val in v.items()}
+
+    def enc(v: FieldValue) -> Encoded:
+        return json.dumps(items(v, inner.encode))
 
     def dec(s: Encoded) -> dict[str, FieldValue]:
         items: JsonValue = json.loads(s)
@@ -2193,7 +2313,28 @@ def _classify_dict(args: tuple[TypeForm, ...]) -> TypeTranslation:
             raise TypeError(msg)
         return json.dumps({k: inner.encode_wire(val) for k, val in v.items()})
 
-    return replace(
+    def nested_form(form: NestedForm) -> NestedForm:
+        owner = "dict[str, T]"
+
+        def show(node: Node, model_text: Callable[[ModelStorage], str]) -> Encoded:
+            nodes = cast("dict[str, Node]", node)
+            return json.dumps({k: form.show(x, model_text) for k, x in nodes.items()})
+
+        return NestedForm(
+            encode=lambda v: OrderedDict(items(v, form.encode)),
+            decode=lambda node: {
+                k: form.decode(x) for k, x in cast("dict[str, Node]", node).items()
+            },
+            read=lambda v: OrderedDict(
+                {k: form.read(x) for k, x in as_object(v, owner).items()}
+            ),
+            from_wire=lambda v: OrderedDict(
+                {k: form.from_wire(x) for k, x in as_object(v, owner).items()}
+            ),
+            show=show,
+        )
+
+    translation = replace(
         inner,
         sort=f"Map String {_paren(inner.sort)}",
         encode=enc,
@@ -2203,6 +2344,9 @@ def _classify_dict(args: tuple[TypeForm, ...]) -> TypeTranslation:
         from_json=from_json,
         to_wire=None if inner.to_wire is None else to_wire,
         from_wire=None if inner.from_wire is None else from_wire,
+    )
+    return _with_nested(
+        translation, None if inner.nested is None else nested_form(inner.nested)
     )
 
 
@@ -2357,6 +2501,7 @@ def classify(typ: TypeForm) -> TypeTranslation:
             from_json=inner.from_json,
             to_wire=inner.to_wire,
             from_wire=inner.from_wire,
+            nested=inner.nested,
         )
 
     # Symbolic GADT terms are a first-class wire value. They encode as the
@@ -2388,11 +2533,24 @@ def classify(typ: TypeForm) -> TypeTranslation:
         def from_wire(v: JsonValue) -> Encoded:
             return _NONE_TEXT if v is None else _escape_none_text(inner.encode_wire(v))
 
+        def nested_form(form: NestedForm) -> NestedForm:
+            # the text of a present value starts a JSON object or array, so
+            # it never needs the escape that keeps it apart from None's
+            return NestedForm(
+                encode=lambda v: None if v is None else form.encode(v),
+                decode=lambda node: None if node is None else form.decode(node),
+                read=lambda v: None if v is None or v == _NONE_TEXT else form.read(v),
+                from_wire=lambda v: None if v is None else form.from_wire(v),
+                show=lambda node, model_text: (
+                    _NONE_TEXT if node is None else form.show(node, model_text)
+                ),
+            )
+
         # ``replace`` carries the inner translation's auxiliary
         # contribution through: wrapping a value in ``T | None`` changes
         # how it is spelled on the wire, not which sorts the parent
         # Model's Theory has to declare.
-        return replace(
+        translation = replace(
             inner,
             sort=f"Maybe {_paren(inner.sort)}",
             encode=enc,
@@ -2402,6 +2560,9 @@ def classify(typ: TypeForm) -> TypeTranslation:
             from_json=from_json,
             to_wire=None if inner.to_wire is None else to_wire,
             from_wire=None if inner.from_wire is None else from_wire,
+        )
+        return _with_nested(
+            translation, None if inner.nested is None else nested_form(inner.nested)
         )
 
     # scalar
@@ -2654,9 +2815,12 @@ def make_opaque_translation() -> TypeTranslation:
 def _embed_translation(base: TypeForm, metadata: tuple[Opaque, ...]) -> TypeTranslation:
     """Build a TypeTranslation for an ``Embed[T]`` field.
 
-    Stored as the JSON-encoded storage dict of the embedded Model. Decoded
-    by reconstructing a ``T`` via its private ``from_storage_dict`` hook
-    (no validation re-runs because the storage is already in encoded form).
+    Stored as the storage of the embedded Model, which the two Models share.
+    Decoded by building a ``T`` over that storage (no validation re-runs
+    because the storage is already in encoded form). The stored text is a
+    JSON object of the embedded Model's fields, in which a field that holds
+    Models itself is JSON rather than text (see
+    [didactic.types._nested][]).
 
     When ``T`` is a [didactic.api.TaggedUnion][didactic.api.TaggedUnion] root,
     the encoder preserves the variant subclass identity (the input is a
@@ -2694,6 +2858,7 @@ def _embed_translation(base: TypeForm, metadata: tuple[Opaque, ...]) -> TypeTran
 
     target_cls: type[Model] = base
     target_name = target_cls.__name__
+    owner = f"Embed[{target_name}]"
     is_union_root = (
         issubclass(target_cls, TaggedUnion)
         and target_cls is not TaggedUnion
@@ -2705,21 +2870,18 @@ def _embed_translation(base: TypeForm, metadata: tuple[Opaque, ...]) -> TypeTran
         else None
     )
 
-    def _resolve_variant(items: dict[str, JsonValue]) -> type[Model]:
+    def _resolve_variant(disc_value: JsonValue) -> type[Model]:
         """Pick the variant subclass for a stored Embed[Root] payload.
 
         The discriminator field is a ``Literal[...]`` of string values
         (the only shape ``TaggedUnion`` accepts), and the panproto
         String encoder is the identity, so the stored discriminator
-        value sits in ``items`` as the raw string. Look it up in the
-        live variant registry; fall back to ``target_cls`` if the
-        discriminator key is absent (the legacy single-class Embed
-        path) or holds an unregistered value (a stale storage from a
-        schema older than the current variant registry).
+        value is the raw string. Look it up in the live variant registry;
+        fall back to ``target_cls`` if the discriminator key is absent (the
+        legacy single-class Embed path) or holds an unregistered value (a
+        stale storage from a schema older than the current variant
+        registry).
         """
-        if not is_union_root or discriminator is None:
-            return target_cls
-        disc_value = items.get(discriminator)
         if disc_value is None:
             return target_cls
         variants = cast(
@@ -2728,7 +2890,7 @@ def _embed_translation(base: TypeForm, metadata: tuple[Opaque, ...]) -> TypeTran
         )
         return variants.get(disc_value, target_cls)
 
-    def encode(v: FieldValue) -> Encoded:
+    def encode(v: FieldValue) -> Node:
         # accept either a target_cls instance (or, for TaggedUnion roots,
         # any registered variant instance) or a dict. The dict path goes
         # through ``model_validate_json`` (not ``model_validate``) so each
@@ -2736,28 +2898,43 @@ def _embed_translation(base: TypeForm, metadata: tuple[Opaque, ...]) -> TypeTran
         # ``[1, 2, 3]`` for a ``tuple[int, ...]`` field get the
         # list-to-tuple coercion before the field encoder asserts.
         if isinstance(v, target_cls):
-            return json.dumps(v.to_storage_dict())
+            return v.to_storage()
         if isinstance(v, dict):
-            return json.dumps(
-                target_cls.model_validate_json(json.dumps(v)).to_storage_dict()
-            )
+            return target_cls.model_validate_json(json.dumps(v)).to_storage()
         msg = (
             f"Embed[{target_name}] expected a {target_name} instance or dict; "
             f"got {type(v).__name__}"
         )
         raise TypeError(msg)
 
-    def decode(s: Encoded) -> FieldValue:
-        items = json.loads(s)
-        if not isinstance(items, dict):
-            msg = (
-                f"expected JSON object for Embed[{target_name}]; "
-                f"got {type(items).__name__}"
-            )
-            raise TypeError(msg)
-        items_dict = cast("dict[str, JsonValue]", items)
-        variant_cls = _resolve_variant(items_dict)
-        return variant_cls.from_storage_dict(cast("dict[str, str]", items_dict))
+    def decode(node: Node) -> FieldValue:
+        storage = cast("ModelStorage", node)
+        if discriminator is None:
+            return target_cls.from_storage(storage)
+        tag = storage.get(discriminator) if discriminator in storage.names() else None
+        return _resolve_variant(tag).from_storage(storage)
+
+    def read(v: JsonValue) -> Node:
+        items = as_object(v, owner)
+        if discriminator is None:
+            return target_cls.read_storage(items)
+        variant_cls = _resolve_variant(items.get(discriminator))
+        if variant_cls is target_cls:
+            # the root declares none of the variant's own fields; keep them
+            # as they are for a reader that knows the variant
+            return NestedStorage(cast("dict[str, Stored]", items), {}, {})
+        return variant_cls.read_storage(items)
+
+    def from_wire(v: JsonValue) -> Node:
+        # the wire dict of a stored embedded Model (inside a stored
+        # tagged-union value, say) was validated when it was stored;
+        # rebuild its storage without validating its subtree again.
+        items = as_object(v, owner)
+        tag = None if discriminator is None else items.get(discriminator)
+        return _resolve_variant(tag).from_wire_dict(items).to_storage()
+
+    def show(node: Node, model_text: Callable[[ModelStorage], str]) -> Encoded:
+        return model_text(cast("ModelStorage", node))
 
     def from_json(v: JsonValue) -> FieldValue:
         # the JSON form is the model_dump dict (decoded values), not
@@ -2769,23 +2946,17 @@ def _embed_translation(base: TypeForm, metadata: tuple[Opaque, ...]) -> TypeTran
         msg = f"expected JSON object for Embed[{target_name}]; got {type(v).__name__}"
         raise TypeError(msg)
 
-    def from_wire(v: JsonValue) -> Encoded:
-        # the wire dict of a stored embedded Model (inside a stored
-        # tagged-union value, say) was validated when it was stored;
-        # rebuild its storage dict without validating its subtree again.
-        if isinstance(v, dict):
-            rebuilt = _resolve_variant(v).from_wire_dict(v)
-            return json.dumps(rebuilt.to_storage_dict())
-        msg = f"expected JSON object for Embed[{target_name}]; got {type(v).__name__}"
-        raise TypeError(msg)
-
+    nested = NestedForm(
+        encode=encode, decode=decode, read=read, from_wire=from_wire, show=show
+    )
     return TypeTranslation(
         sort=f"Embed {target_name}",
-        encode=encode,
-        decode=decode,
+        encode=nested.encode_text,
+        decode=nested.decode_text,
         inner_kind="embed",
         from_json=from_json,
-        from_wire=from_wire,
+        from_wire=nested.wire_text,
+        nested=nested,
     )
 
 
