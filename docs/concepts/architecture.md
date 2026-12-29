@@ -66,11 +66,15 @@ dict, not at user code.
 
 ## How a value travels
 
-A field's value is held in encoded form (always `str`) on the
-underlying `ModelStorage`. Reading the field decodes through the
-field's `TypeTranslation`. JSON dumps go through one extra encoding
-pass for non-natively-JSON types (`datetime` to ISO 8601, `Decimal`
-to numeric string, etc.); validation reverses the same conversion.
+A field's value is held in encoded form (`str`) on the underlying
+`ModelStorage`. Reading the field decodes through the field's
+`TypeTranslation`. A field that holds Models (`M`, `Embed[M]`, or a
+container of them) holds the storage of each embedded Model instead,
+which the two Models share, so building an outer Model and reading an
+inner one encode and decode nothing; its text is printed for pickling.
+JSON dumps go through one extra encoding pass for non-natively-JSON
+types (`datetime` to ISO 8601, `Decimal` to numeric string, etc.);
+validation reverses the same conversion.
 
 ## Why frozen, why immutable
 

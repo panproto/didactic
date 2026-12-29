@@ -55,6 +55,7 @@ from didactic.fields._validators import (
 from didactic.gadt._ast import Term
 from didactic.models._meta import ModelMeta, read_class_annotations
 from didactic.models._storage import DictStorage
+from didactic.types._nested import NestedStorage, first_malformed, not_text
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -62,6 +63,8 @@ if TYPE_CHECKING:
     from didactic.axioms._axioms import Axiom
     from didactic.codegen._json_schema import JsonSchemaDoc
     from didactic.fields._fields import FieldSpec
+    from didactic.models._storage import ModelStorage
+    from didactic.types._nested import NestedForm, Node, Stored
     from didactic.types._typing import Encoded, FieldValue, JsonObject, JsonValue
 
 
@@ -104,6 +107,7 @@ class Model(metaclass=ModelMeta):
     # creation time. Declared here so type checkers see them on every
     # subclass; the metaclass overwrites them with concrete values.
     __field_specs__: ClassVar[dict[str, FieldSpec]] = {}
+    __nested_forms__: ClassVar[dict[str, NestedForm]] = {}
     __computed_fields__: ClassVar[frozenset[str]] = frozenset()
     __class_axioms__: ClassVar[tuple[Axiom, ...]] = ()
 
@@ -160,7 +164,7 @@ class Model(metaclass=ModelMeta):
         cls = type(self)
         specs = cls.__field_specs__
 
-        encoded: dict[str, Encoded] = {}
+        encoded: dict[str, Stored] = {}
         opaque_storage: dict[str, object] = {}
         errors: list[ValidationErrorEntry] = []
 
@@ -248,7 +252,7 @@ class Model(metaclass=ModelMeta):
             raise ValidationError(entries=tuple(errors), model=cls)
 
         # bypass our own __setattr__ guard
-        object.__setattr__(self, "_storage", DictStorage(encoded))
+        object.__setattr__(self, "_storage", _new_storage(cls, encoded))
         object.__setattr__(self, "_derived_cache", {})
         object.__setattr__(self, "_opaque_storage", opaque_storage)
 
@@ -340,17 +344,58 @@ class Model(metaclass=ModelMeta):
         """
         # `__getattr__` is only called for misses on `__getattribute__`,
         # so we never accidentally shadow methods declared on the class.
-        cls = type(self)
         try:
-            spec = cls.__field_specs__[name]
+            decode, form = type(self).__field_readers__[name]
         except KeyError:
-            msg = f"{cls.__name__!r} has no field {name!r}"
+            msg = f"{type(self).__name__!r} has no field {name!r}"
             raise AttributeError(msg) from None
-        if spec.is_opaque:
+        if form is not None:
+            storage = self._storage
+            if not isinstance(storage, NestedStorage):
+                storage = self._nested_storage(storage)
+            node = storage.node(name, form)
+            return None if node is None else form.decode(node)
+        if decode is None:
             opaque_storage = cast("dict[str, object]", self._opaque_storage)
             return cast("FieldValue", opaque_storage[name])
-        encoded = self._storage.get(name)
-        return spec.translation.decode(encoded)
+        return decode(self._storage.get(name))
+
+    def _nested_storage(self, storage: ModelStorage) -> NestedStorage:
+        """Replace the text of an unpickled instance with storage it is read into.
+
+        Parameters
+        ----------
+        storage
+            The instance's storage, which holds only text.
+
+        Returns
+        -------
+        NestedStorage
+            The instance's storage from now on, with the same fields.
+        """
+        nested = NestedStorage(storage.to_dict(), {}, type(self).__nested_forms__)
+        object.__setattr__(self, "_storage", nested)
+        return nested
+
+    def _stored_value(self, spec: FieldSpec, fname: str) -> FieldValue:
+        """Return the decoded value of a field that is not opaque.
+
+        Parameters
+        ----------
+        spec
+            The field's spec.
+        fname
+            The field name.
+
+        Returns
+        -------
+        FieldValue
+            The decoded value.
+        """
+        form = spec.translation.nested
+        if form is None:
+            return spec.translation.decode(self._storage.get(fname))
+        return form.decode(cast("NestedStorage", self.to_storage()).node(fname, form))
 
     def __setattr__(self, name: str, value: FieldValue) -> None:
         """Reject all attribute assignment after construction."""
@@ -383,7 +428,7 @@ class Model(metaclass=ModelMeta):
         cls = type(self)
         specs = cls.__field_specs__
         errors: list[ValidationErrorEntry] = []
-        encoded: dict[str, Encoded] = {}
+        encoded: dict[str, Stored] = {}
         opaque_overrides: dict[str, object] = {}
 
         for k, v in changes.items():
@@ -417,7 +462,12 @@ class Model(metaclass=ModelMeta):
         if errors:
             raise ValidationError(entries=tuple(errors), model=cls)
 
-        new_storage = self._storage.replaced(encoded)
+        storage = self.to_storage()
+        new_storage = (
+            storage.replaced(encoded)
+            if isinstance(storage, NestedStorage)
+            else storage.replaced(cast("dict[str, Encoded]", encoded))
+        )
         new = cls.__new__(cls)
         object.__setattr__(new, "_storage", new_storage)
         old_opaque = cast("dict[str, object]", self._opaque_storage)
@@ -511,7 +561,7 @@ class Model(metaclass=ModelMeta):
                 key = spec.alias if by_alias and spec.alias else fname
                 result[key] = raw
                 continue
-            value = spec.translation.decode(self._storage.get(fname))
+            value = self._stored_value(spec, fname)
             if exclude_none and value is None:
                 continue
             if exclude_defaults and not spec.is_required and value == spec.default:
@@ -629,16 +679,15 @@ class Model(metaclass=ModelMeta):
             if spec.is_opaque:
                 result[key] = None
                 continue
-            encoded = self._storage.get(fname)
             # see ``model_dump``: a sum-sort field's storage is its wire JSON
             if spec.translation.inner_kind == "sum":
-                result[key] = cast("JsonValue", json.loads(encoded))
+                result[key] = cast("JsonValue", json.loads(self._storage.get(fname)))
                 continue
             to_wire = spec.translation.to_wire
             if to_wire is not None:
-                result[key] = to_wire(encoded)
+                result[key] = to_wire(self._storage.get(fname))
                 continue
-            value = spec.translation.decode(encoded)
+            value = self._stored_value(spec, fname)
             if isinstance(value, Model):
                 result[key] = value.to_wire_dict(by_alias=by_alias)
             else:
@@ -825,11 +874,17 @@ class Model(metaclass=ModelMeta):
         """Two Models are equal iff their class matches and storages compare equal."""
         if type(other) is not type(self):
             return NotImplemented
-        return self._storage == other._storage  # type: ignore[attr-defined]
+        if self._storage == other._storage:  # type: ignore[attr-defined]
+            return True
+        # equal values of a field that holds Models may be stored as different
+        # texts until they are read
+        if not type(self).__nested_forms__:
+            return False
+        return self.to_storage() == cast("Model", other).to_storage()
 
     def __hash__(self) -> int:
         """Hash from the underlying storage's canonical form."""
-        return hash((type(self), self._storage))
+        return hash((type(self), self.to_storage()))
 
     def __repr__(self) -> str:
         """Pydantic-style ``ClassName(field=value, ...)`` repr."""
@@ -842,7 +897,7 @@ class Model(metaclass=ModelMeta):
     # -- low-level storage hook -------------------------------------------
 
     @classmethod
-    def from_storage_dict(cls, items: dict[str, str]) -> Self:
+    def from_storage_dict(cls, items: Mapping[str, JsonValue]) -> Self:
         """Build an instance directly from an encoded-storage dict.
 
         Parameters
@@ -850,7 +905,9 @@ class Model(metaclass=ModelMeta):
         items
             ``{field_name: encoded_value}`` mapping. Values must already
             be in panproto-shape encoded form (the same shape produced
-            by [to_storage_dict][didactic.api.Model.to_storage_dict]).
+            by [to_storage_dict][didactic.api.Model.to_storage_dict]). A
+            field that holds Models may be given as the JSON its text
+            prints an embedded Model's own fields as, instead of as text.
 
         Returns
         -------
@@ -858,24 +915,102 @@ class Model(metaclass=ModelMeta):
             A new instance whose storage is built from ``items`` directly,
             **without re-running validation**.
 
+        Raises
+        ------
+        didactic.ValidationError
+            If a declared field that holds Models is not a stored value of
+            its type, or any other declared field is not text. The location
+            is the path to the field.
+
         Notes
         -----
-        Private API. Used by [Embed][didactic.api.Embed] field handling and
-        by pickle's ``__setstate__`` hook. Bypassing
-        validation is safe because the values originated from a previously
-        validated instance; do not feed user-supplied data through this
-        hook.
+        Private API. Bypassing validation is safe because the values
+        originated from a previously validated instance; do not feed
+        user-supplied data through this hook.
+        """
+        for fname in cls.__field_specs__.keys() & items.keys():
+            reason = not_text(items[fname])
+            if reason is not None and fname not in cls.__nested_forms__:
+                raise _malformed(cls, (fname,), reason)
+        storage = cls.read_storage(dict(items))
+        found = first_malformed(storage)
+        if found is not None:
+            raise _malformed(cls, *found)
+        return cls.from_storage(storage)
+
+    @classmethod
+    def read_storage(cls, items: dict[str, JsonValue]) -> ModelStorage:
+        """Return storage over the stored fields of an instance.
+
+        Parameters
+        ----------
+        items
+            ``{field_name: stored_value}``, as
+            [from_storage_dict][didactic.api.Model.from_storage_dict] takes
+            it. The storage takes ownership of the dict.
+
+        Returns
+        -------
+        ModelStorage
+            The storage. Nothing is checked here; each field is read when
+            it is first asked for.
+
+        Notes
+        -----
+        Private API. Used to read the stored text of an embedded Model.
+        """
+        forms = cls.__nested_forms__
+        if not forms:
+            return DictStorage(cast("Mapping[str, Encoded]", items))
+        return NestedStorage(cast("dict[str, Stored]", items), {}, forms)
+
+    @classmethod
+    def from_storage(cls, storage: ModelStorage) -> Self:
+        """Build an instance over existing storage.
+
+        Parameters
+        ----------
+        storage
+            The storage of a validated instance, which the new one shares.
+
+        Returns
+        -------
+        Model
+            The new instance. Opaque values are not part of the storage, so
+            reading an opaque field of it raises ``KeyError``.
+
+        Notes
+        -----
+        Private API. Used by [Embed][didactic.api.Embed] field handling.
         """
         new = cls.__new__(cls)
-        object.__setattr__(new, "_storage", DictStorage(items))
+        object.__setattr__(new, "_storage", storage)
         object.__setattr__(new, "_derived_cache", {})
-        # opaque fields don't survive a pure storage-dict round-trip
-        # (their values live in a per-instance side table that ``items``
-        # doesn't carry); seed an empty side table so ``__getattr__``
-        # produces a clear KeyError if anyone reads an opaque field on
-        # a from_storage_dict-built instance.
+        # opaque fields don't survive a pure storage round-trip (their
+        # values live in a per-instance side table that the storage doesn't
+        # carry); seed an empty side table so ``__getattr__`` produces a
+        # clear KeyError if anyone reads an opaque field on the instance.
         object.__setattr__(new, "_opaque_storage", {})
         return new
+
+    def to_storage(self) -> ModelStorage:
+        """Return the storage of this instance, to share with another Model.
+
+        Returns
+        -------
+        ModelStorage
+            The storage itself; it is immutable. That of an unpickled
+            instance holds only text until this is first called.
+
+        Notes
+        -----
+        Private API, the inverse of
+        [from_storage][didactic.api.Model.from_storage].
+        """
+        storage: ModelStorage = cast("ModelStorage", self._storage)
+        if type(self).__nested_forms__ and not isinstance(storage, NestedStorage):
+            return self._nested_storage(storage)
+        return storage
 
     @classmethod
     def from_wire_dict(cls, payload: JsonObject) -> Self:
@@ -895,10 +1030,9 @@ class Model(metaclass=ModelMeta):
         Model
             A new instance whose storage is rebuilt field by field through
             each translation's ``encode_wire``, **without re-running
-            validation**. A field whose value is a tagged union, an
-            embedded Model, or a container of either keeps its subtree as
-            stored text, so the cost is proportional to this instance's own
-            fields, not to the size of the tree beneath it.
+            validation**. A field whose value is a tagged union or a
+            container of them keeps its subtree as stored text. A field that
+            holds Models has their storage rebuilt with it.
 
         Raises
         ------
@@ -918,7 +1052,7 @@ class Model(metaclass=ModelMeta):
         was validated when it was encoded; do not feed user-supplied data
         through this hook.
         """
-        storage: dict[str, str] = {}
+        storage: dict[str, Stored] = {}
         opaque_storage: dict[str, FieldValue] = {}
         for fname, spec in cls.__field_specs__.items():
             if spec.is_opaque:
@@ -947,10 +1081,12 @@ class Model(metaclass=ModelMeta):
             # ``model_dump``), so its stored text is that JSON printed.
             if spec.translation.inner_kind == "sum":
                 storage[fname] = json.dumps(wire)
+            elif spec.translation.nested is not None:
+                storage[fname] = spec.translation.nested.from_wire(wire)
             else:
                 storage[fname] = spec.translation.encode_wire(wire)
         new = cls.__new__(cls)
-        object.__setattr__(new, "_storage", DictStorage(storage))
+        object.__setattr__(new, "_storage", _new_storage(cls, storage))
         object.__setattr__(new, "_derived_cache", {})
         object.__setattr__(new, "_opaque_storage", opaque_storage)
         return new
@@ -965,7 +1101,7 @@ class Model(metaclass=ModelMeta):
             form of every declared field. Round-trips through
             [from_storage_dict][didactic.api.Model.from_storage_dict].
         """
-        return cast("DictStorage", self._storage).to_dict()
+        return self.to_storage().to_dict()
 
     # -- pickle ---------------------------------------------------------
 
@@ -978,7 +1114,7 @@ class Model(metaclass=ModelMeta):
             ``{field_name: encoded_value}`` ready to be restored by
             [__setstate__][didactic.api.Model.__setstate__].
         """
-        return cast("DictStorage", self._storage).to_dict()
+        return self.to_storage().to_dict()
 
     def __setstate__(self, state: dict[str, str]) -> None:
         """Pickle hook; restore the storage from the encoded items.
@@ -993,6 +1129,8 @@ class Model(metaclass=ModelMeta):
         Goes through ``object.__setattr__`` because the class's own
         ``__setattr__`` rejects all attribute writes after construction.
         """
+        # the text of a field that holds Models is read when it is needed;
+        # see ``to_storage``
         object.__setattr__(self, "_storage", DictStorage(state))
         object.__setattr__(self, "_derived_cache", {})
         # opaque fields aren't pickle-encoded (their values live by
@@ -1223,6 +1361,35 @@ def _fallback_subscript(cls: type[Model], params: object) -> type[Model]:
     raise TypeError(msg)
 
 
+def _new_storage(cls: type[Model], items: dict[str, Stored]) -> ModelStorage:
+    """Return the storage of an instance of ``cls`` with the given entries.
+
+    Parameters
+    ----------
+    cls
+        The Model class.
+    items
+        One entry per field: a node for a field that holds Models, and
+        text for any other. The storage takes ownership of the dict.
+
+    Returns
+    -------
+    ModelStorage
+        A ``NestedStorage`` if ``cls`` has fields that hold Models, and a
+        ``DictStorage`` otherwise.
+    """
+    if cls.__nested_forms__:
+        nodes = cast("dict[str, Node]", items)
+        return NestedStorage(items, nodes, cls.__nested_forms__)
+    return DictStorage(cast("dict[str, Encoded]", items))
+
+
+def _malformed(cls: type[Model], path: tuple[str, ...], msg: str) -> ValidationError:
+    """Return the error for a stored field that cannot be read."""
+    entry = ValidationErrorEntry(loc=path, type="type_error", msg=msg)
+    return ValidationError(entries=(entry,), model=cls)
+
+
 def _to_json_safe(value: FieldValue | JsonValue) -> JsonValue:
     """Recursively coerce a decoded value into a JSON-encodable form.
 
@@ -1271,7 +1438,10 @@ def _to_json_safe(value: FieldValue | JsonValue) -> JsonValue:
         return [_to_json_safe(v) for v in value]
     # All remaining FieldValue / JsonValue inhabitants are frozensets
     # after the preceding ``isinstance`` cascade.
-    # sort by repr so output is deterministic across runs
+    # sort by repr so output is deterministic across runs; a lone member has
+    # nothing to be ordered against, and its repr can be a whole tree
+    if len(value) == 1:
+        return [_to_json_safe(member) for member in value]
     return sorted((_to_json_safe(v) for v in value), key=repr)
 
 
@@ -1396,7 +1566,7 @@ def _run_field_pipeline(
     spec: FieldSpec,
     fname: str,
     value: FieldValue,
-) -> Encoded:
+) -> Stored:
     """Run converter, before-validators, encoder, after-validators.
 
     Parameters
@@ -1412,8 +1582,9 @@ def _run_field_pipeline(
 
     Returns
     -------
-    str
-        The panproto-shaped encoded form.
+    Stored
+        The node of a field that holds Models, and the panproto-shaped
+        encoded text of any other field.
 
     Raises
     ------
@@ -1438,7 +1609,10 @@ def _run_field_pipeline(
         except (ValueError, TypeError) as exc:
             raise _ValidatorError(str(exc)) from exc
 
-    encoded_value = spec.translation.encode(value)
+    form = spec.translation.nested
+    encoded_value = (
+        spec.translation.encode(value) if form is None else form.encode(value)
+    )
 
     if not any(mode == "after" for _, mode in validators):
         return encoded_value
@@ -1447,7 +1621,11 @@ def _run_field_pipeline(
     # Pydantic's behaviour where the post-coercion value is what the
     # validator inspects. Re-encode if any validator returned a
     # different value.
-    typed: FieldValue = spec.translation.decode(encoded_value)
+    typed: FieldValue = (
+        spec.translation.decode(cast("Encoded", encoded_value))
+        if form is None
+        else form.decode(cast("Node", encoded_value))
+    )
     new_value = typed
     for method_name, mode in validators:
         if mode != "after":
@@ -1459,7 +1637,9 @@ def _run_field_pipeline(
 
     if new_value is typed:
         return encoded_value
-    return spec.translation.encode(new_value)
+    return (
+        spec.translation.encode(new_value) if form is None else form.encode(new_value)
+    )
 
 
 # alias for adoption ergonomics

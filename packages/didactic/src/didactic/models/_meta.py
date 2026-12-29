@@ -54,18 +54,24 @@ from didactic.models._config import DEFAULT_CONFIG, ExtraPolicy, ModelConfig
 from didactic.types._types import TypeForm, classify, make_opaque_translation
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     import panproto
 
     from didactic.axioms._axioms import Axiom
     from didactic.models._model import Model
+    from didactic.types._nested import NestedForm
     from didactic.types._typing import (
         DefaultOrMissing,
+        Encoded,
         FieldValue,
         JsonValue,
         Opaque,
     )
+
+
+type FieldReader = tuple[Callable[[Encoded], FieldValue] | None, NestedForm | None]
+"""A field's text decoder (``None`` if it is opaque) and its nested form."""
 
 
 def _deferred_encode(_: FieldValue) -> str:
@@ -379,6 +385,8 @@ class ModelMeta(type):
 
     # populated on each subclass; read-only at runtime
     __field_specs__: dict[str, FieldSpec]
+    __nested_forms__: dict[str, NestedForm]
+    __field_readers__: dict[str, FieldReader]
     __schema_kind__: str
     __model_config__: ModelConfig
     __computed_fields__: tuple[str, ...]
@@ -431,6 +439,8 @@ class ModelMeta(type):
         # the very first pass over `Model` itself has nothing to extract
         if not bases or all(not isinstance(b, ModelMeta) for b in bases):
             cls.__field_specs__ = {}
+            cls.__nested_forms__ = {}
+            cls.__field_readers__ = {}
             cls.__schema_kind__ = name
             cls.__model_config__ = DEFAULT_CONFIG
             cls.__computed_fields__ = ()
@@ -443,6 +453,20 @@ class ModelMeta(type):
         cls.__schema_kind__ = name
         cls.__model_config__ = mcs._resolve_config(cls, config_overrides)
         cls.__field_specs__ = ModelMeta.collect_field_specs(cls)
+        # the fields that hold Models, which a Model stores as nodes
+        cls.__nested_forms__ = {
+            fname: spec.translation.nested
+            for fname, spec in cls.__field_specs__.items()
+            if spec.translation.nested is not None
+        }
+        # what attribute access needs of each spec, in one lookup
+        cls.__field_readers__ = {
+            fname: (
+                None if spec.is_opaque else spec.translation.decode,
+                spec.translation.nested,
+            )
+            for fname, spec in cls.__field_specs__.items()
+        }
         cls.__computed_fields__ = computed_field_names(cls)
         # ``derived_field_names`` is a pure function of the class (it walks
         # the MRO for ``@derived``-marked properties), so materialise it once
